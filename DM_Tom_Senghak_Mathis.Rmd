@@ -1,0 +1,812 @@
+---
+title: "Assignment: Labor Market and Origin"
+subtitle: "Tom Bourdareau, Senghak Rou, Mathis Villaret"
+date: "2026-04-22"
+
+output:
+  pdf_document:
+    latex_engine: xelatex
+
+header-includes:
+  - \usepackage{fvextra}
+  - \fvset{breaklines=true, breakanywhere=true}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,fontsize=\small,commandchars=\\\{\}}
+  - \RecustomVerbatimEnvironment{verbatim}{Verbatim}{breaklines,breakanywhere,fontsize=\small}
+  - \setlength{\emergencystretch}{3em}
+
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+
+options(width = 70)
+library(haven)
+library(dplyr)
+library(estimatr)
+library(lmtest)
+library(sandwich)
+library(texreg)
+# Package for Instrumental Variables
+library(AER)
+library(margins)
+library(plm)
+library(modelsummary) # We use modelsummary for clean output tables
+library(kableExtra)
+my_gof_omit <- "RMSE|Adj|Log|AIC|BIC|Deviance"
+```
+
+# 1 - Intensive margin (net hourly wage)
+
+We are interested in the **effect of origin on the wage level** among **employed active** individuals.
+
+**Data filter for question 1:**
+
+-   last quarter: `t == 6`
+-   employed active: `employment_status == 1`
+-   we impose that the wage is not missing: `!is.na(hourly_wage)`
+
+> In the results below, the sample used (for Q1/Q2) contains **4046** observations.
+
+```{r}
+data <- read_dta("DM_Subject_2_Data.dta")
+
+# Variable Mapping (French to English)
+# As the DM is in english, we renamed variables in english for coherence
+data <- data %>%
+  rename(
+    monthly_wage          = salmensuel,
+    hours_worked          = heuretra,
+    employment_status     = acteu,
+    origin                = origine,
+    male                  = homme,
+    urban_unit_size       = tuu,
+    contract_type         = contrat,
+    occupational_category = csp_actif,
+    education_level       = education,
+    father_occ_cat        = csp_pere,
+    mother_occ_cat        = csp_mere,
+    individual_id         = id_individu
+  )
+
+# We create these on the 'data' object so they exist in all filtered subsets.
+data$hourly_wage <- data$monthly_wage / (data$hours_worked * 4.33)
+data$log_hourly_wage <- log(data$hourly_wage)
+
+# Create Subsets
+# Question 1 & 2 Subset
+data_q1 <- data %>%
+  filter(t == 6, employment_status == 1, !is.na(log_hourly_wage), origin != 99) %>%
+  mutate(
+    age2 = age^2,
+    origin = factor(origin),
+    urban_unit_size = factor(urban_unit_size),
+    region = factor(region)
+  )
+
+# Question 3 Subset (Panel)
+panel_data <- data %>%
+  filter((t == 1 | t == 6), employment_status == 1, !is.na(log_hourly_wage), origin != 99) %>%
+  mutate(
+    age2 = age^2,
+    t_factor = factor(t),
+    origin = factor(origin),
+    urban_unit_size = factor(urban_unit_size),
+    region = factor(region)
+  )
+```
+
+## Question 1
+
+### 1.a.
+
+**2 models:**
+
+1.  Regression in **level**: $$
+    hourly\_wage_i = \beta_0 + \sum_{j \neq ref}\beta_j \,origin_{ij} + \gamma_1 age_i + \gamma_2 age_i^2 + \gamma_3 \,male_i + u_i
+    $$
+2.  Regression in **logarithm**: $$
+    log\_hourly\_wage_i = \beta_0 + \sum_{j \neq ref}\beta_j \,origin_{ij} + \gamma_1 age_i + \gamma_2 age_i^2 + \gamma_3 \,male_i + \varepsilon_i
+    $$
+
+**Choice of explanatory variables:**
+
+We seek to measure the effect, all else being equal, of origin on the wage.
+
+To choose the control variables that help explain the characteristics of individuals that can influence the wage:
+
+-   `age` and `age2`: proxy for potential labor market experience, since actual work experience is not directly observed in the dataset (`age^2` is introduced to capture a non-linearity in the age effect)
+-   `male`: to isolate a structural male/female differential
+-   `origin`: variable of interest. To avoid the collinearity problem, we remove the reference (reference: `origin = 01` (France)).
+
+We do not include variables that could be **consequences** of the origin (contract type, occupational category, sector, hours worked, education, etc.). Including them too early would risk introducing **included variable bias**: we risk “breaking” the total effect of origin and biasing the interpretation. We will control for these variables by exploring other specifications in 1.c., to distinguish true labor discrimation from other forms of discrimination. 
+
+**Distinction between causality and correlation:** Despite the presence of our control variables, the coefficient associated with the "origin" variable cannot be interpreted as a strictly causal effect. Our model potentially suffers from omitted variable bias. Indeed, origin is probably correlated with unobserved factors that directly influence the wage, such as social capital and family network, hiring discrimination, or highly localized residence. As long as we do not have the exogeneity of the residuals, the obtained estimates will therefore measure a correlation rather than pure causality.
+
+-   **Model in level:**
+```{r}
+m1_level <- lm_robust(hourly_wage ~ origin + age + age2 + male,
+                      data = data_q1, se_type = "stata")
+```
+
+-   **Log model:**
+```{r}
+m1_log <- lm_robust(log(hourly_wage) ~ origin + age + age2 + male,
+                    data = data_q1, se_type = "stata")
+```
+
+Finally, in this specification, we introduce region and urban_unit_size to account for structural geographic disparities in the French labor market. Nominal wages are systematically higher in densely populated areas, particularly in the Île-de-France region, to compensate for a significantly higher cost of living and specific local economic dynamics. We should although be careful: it is highly possible that region and urban_unit_size are correlated or even caused partially by origin. Indeed, for economical and historical reasons, immigrants of different origins could concentrate in specific areas. In this case, adding them leads to the same problem as with other variables that can be consequences of origin. 
+
+-   **Log model, with added control variables:**
+```{r}
+m2_log <- lm_robust(log(hourly_wage) ~ origin + age + age2 + male + urban_unit_size + region,
+                    data = data_q1, se_type = "stata")
+```
+
+
+### 1.b.
+
+-   **Mathematical checks**
+The F-stats are sufficiently high for the three models, meaning that our models are not completely useless.
+
+-   **Model in level:**
+Some of the coefficients are negative, which suggests that some individuals originating from a country other than France are penalized in terms of salary. Some coefficients are also positive, which would indicate an opposite effect. 
+
+**Interpretation for `origin03`:** All else (that we control for) being equal, individuals originating from Northern Europe earn on average **€1.46 more** per hour than individuals of French origin. The result is statistically significant at the 5% and 10% level (p-value=0.048). 
+
+**Interpretation for `origin06`:** All else (that we control for) being equal, individuals from group Maghreb earn on average **€0.83 less** per hour than individuals of French origin. This result is statistically significant at the 5% and 10% level (p=0.035).
+
+
+-   **Log model:**
+Here, all the origin coefficients are negative except two: Northern Europe (origin03) and the Middle East (origin08).
+
+**Interpretation for `origin03`:** All else (that we control for) being equal, the average net hourly wage of individuals originating from Northern Europe is **12.3%** higher than that of individuals of French origin. This result is **statistically significant** at the 5% level (p-value=0.013).
+
+**Interpretation for `origin07`:** All else (that we control for) being equal, the average net hourly wage of individuals originating from the **rest of Africa** is approximately **15.3%** lower than that of individuals of French origin. This result is **significant at the 1% level** (p-value=0.00074).
+
+**Qualitative interpretation:**
+
+Comparing the first two models shows that origin remains a discriminating factor in the labor market, even after controlling for age and gender. The existence of negative and significant coefficients (notably for Africa excluding the Maghreb) highlights disparities that, since they cannot be explained by the included control variables, can be interpreted as potential wage inequalities.
+
+For the remainder of the analysis, we will retain the log model, which is more suited to the data. Indeed, the distribution of wages in reality is asymmetrical and skewed to the right (there is a minority of very high wages). Applying the logarithm helps "compress" these extreme values. This brings the distribution of the dependent variable closer to a normal distribution, making the OLS estimator more robust and the statistical tests (p-values) more reliable.
+
+**Comparison when we add regions and urban_unit_size** 
+If we look again at `origin03` and `origin07` we see that both decreases (this is through for every `origin` variables, but we focus on these two for the sake of clarity).
+Because individuals from these origins are disproportionately concentrated in the Paris region and large urban centers—where nominal wages are higher to compensate for the cost of living—their true wage disadvantage was previously masked. By comparing workers within the same local labor market, we find that the 'true' origin-based penalty is actually lower.
+In the case of `origin03` (rest of Africa), the negative origin effect was attenuated cause of this concentration in urban areas. In the case of `origin07`, the positive origin effect wass accentuated because of concentration in urban areas, although the reasons for it can differ. 
+
+### 1.c.
+
+We will start from the log model from question 1.b): 
+$$
+log(hourly\_wage) \sim origin + age + age^2 + male + region + urban\_unit\_size
+$$
+
+Then we add variables describing employment, which are likely to channel the effect of origin, as well as education variables 
+- `education` : highest level of education achieved
+```{r}
+m3_log <- lm_robust(log(hourly_wage) ~ origin + age + age2 + male + urban_unit_size + region + education_level, data = data_q1, se_type = "stata")
+```
+-   `contract_type` : type of contract
+
+```{r}
+m4_log <- lm_robust(log(hourly_wage) ~ origin + age + age2 + male + urban_unit_size + region + education_level + contract_type, data = data_q1, se_type = "stata")
+```
+
+-   `occupational_category` : socio-professional category (intermediate level)
+
+```{r}
+m5_log <- lm_robust(log(hourly_wage) ~ origin + age + age2 + male  + urban_unit_size + region + education_level + contract_type + occupational_category, data = data_q1, se_type = "stata")
+```
+
+```{r}
+models_q1 <- list(
+  "Baseline Level" = m1_level,
+  "Baseline Log"   = m1_log,
+  "Added geo."     = m2_log,
+  "Education"      = m3_log,
+  "Edu. + C. Type" = m4_log,
+  "Edu. + CSP"     = m5_log
+)
+f_stats_q1 <- sapply(models_q1, function(m) {
+  as.numeric(summary(m)$fstatistic[1])
+})
+rows_q1 <- data.frame(
+  term = "F-statistic",
+  "Level" = round(f_stats_q1[1], 3),
+  "Log" = round(f_stats_q1[2], 3),
+  "Geo" = round(f_stats_q1[3], 3),
+  "Education" = round(f_stats_q1[4], 3),
+  "Edu + Cont" = round(f_stats_q1[5], 3),
+  "Full" = round(f_stats_q1[6], 3),
+  check.names = FALSE
+)
+
+# 4. Generate the table
+modelsummary(models_q1, 
+             stars = TRUE, 
+             fmt = 3,
+             title = "Decomposition of the Origin Wage Gap",
+             gof_omit = my_gof_omit,
+             add_rows = rows_q1,
+             coef_omit = "^region|^urban|^contract|^occupational",
+             output="kableExtra",
+             notes = list(
+             "Note: Robust standard errors (HC1) are reported in parentheses.",
+             "Variables for region, urban unit size, contract type and occupational cateogry are included but not reported for readibility.",
+             "Refer to the Appendix for the full table."
+              ),
+             ) %>%
+  kable_styling(latex_options = c("hold_position"))
+```
+
+We observe a **reduction** in the origin penalty when we control succedely for education, contract type, and employment category, especially for origins that were already heavily penalized previously (Maghreb and the rest of Africa). For example, the coefficient for the rest of Africa (origin07) goes from -0.22 (when looking at the previous model) to -0.064 when adding contract type, occupational category and education. Moreover, it loses its significance.
+
+Therefore, the penalizing effect initially estimated was partly "absorbed" by education- and employment-related variables. Thus, at an identical age, gender, contract, and category, the average wage gap associated with origin becomes less significant. The effect of origin therefore affects the wage through the channels of contract and type of employment, as well as education. The penalty does not stem from discrimination at the exact same position, but rather from access to these positions or types of contracts.
+
+
+## Question 2
+
+### 2.a.
+
+If we include `education_level` as a regressor in the models from question 1, several problems arise:
+
+1.  **Endogeneity / omitted variables:**
+    **Education** is not solely an "exogenous" variable: it partly results from a **choice** and depends on unobserved factors (ability, motivation, family trajectory, financial constraints, etc.). Mathematically, this means that the error term $u_i$ may contain unobserved determinants of wage correlated with education. 
+
+2.  **Simultaneity "origin -> education -> wage" (or "included variable" bias):**
+    Origin can influence the educational trajectory (constraints, school discrimination, family resources), so education may be correlated with these unobserved determinants of wage, that are also correlated with origin. 
+
+3.  **Effect on the `origin` coefficient.**
+    The endogeneity of `education_level` implies that the `origin` coefficient in the OLS regression is also biased: we do not correctly control for the part of the wage that depends on human capital. Depending on the sign of the correlation between `origin`, education, and the omitted determinants of wage, the penalty (or premium) of `origin` can be **attenuated** or **amplified**.
+
+In Q1, our model measured the overall penalty. If we now wish to isolate direct wage discrimination (the effect of origin **given an equal diploma**), we must introduce education into the model. However, as stated, education is endogenous. Estimating it by simple OLS would bias its coefficient and contaminate that of origin. This is why we must reintroduce it using the Instrumental Variables method.
+
+### 2.b.
+
+According to the Econometrics 1 course, an instrumental variable must fulfill 2 criteria:
+
+-   **Relevance:** The instruments must explain education (Cov(`education_level`, `Z`) $\neq 0$)
+-   **Exogeneity:** The instruments must affect the wage **only via education**, and not directly (Cov(`wage`, `Z`) = 0).
+
+Among the variables available in the dataset, reasonable candidates are the parents' characteristics: `mother_occ_cat` and `father_occ_cat`.
+
+Discussion of validity:
+
+-   **Relevance**: plausibly strong (social origin -> schooling). We can verify it later.
+-   **Exogeneity**: more delicate. The parents' occupational category can also affect the wage via independent channels (networks, social capital, employment "obtained through family", hiring discrimination).
+
+**Number of instruments:** according to the course, there must be at least as many instruments as endogenous variables (rank condition).
+
+### 2.c.
+
+We estimate on the last quarter and among employed active individuals (as in question 1):
+
+-   dependent variable: `log_hourly_wage`
+-   endogenous: `education_level`
+-   excluded instruments: `mother_occ_cat` and `father_occ_cat`
+
+```{r}
+# We filter out missing values on our instruments so the model runs properly
+data_q2 <- data_q1 %>% filter(father_occ_cat != "", mother_occ_cat != "")
+
+# First Stage to verify relevance
+# We regress education (endogenous variable) on our instruments (father_occ_cat, mother_occ_cat) + all other controls 
+first_stage <- lm_robust(education_level ~ father_occ_cat + mother_occ_cat + origin + age + age2 + male + region + urban_unit_size, data = data_q2, se_type = "stata")
+```
+
+Here we can verify the relevance of the instrumental variables. We have an F-test of 26.28 > 10....
+
+```{r}
+# 2SLS
+# We regress log_hourly_wage on the predicted values of education and on all the same exogenous control variables
+model_iv <- ivreg(log_hourly_wage ~ education_level + origin + age + age2 + male + region + urban_unit_size | father_occ_cat + mother_occ_cat + origin + age + age2 + male + region + urban_unit_size, 
+                   data = data_q2)
+```
+
+```{r}
+# Table 2: Instrumental Variables
+# Manual extraction for First Stage F-stat
+f_fs <- as.numeric(summary(first_stage)$fstatistic[1])
+rows_q2 <- data.frame(term="F-statistic", "First Stage"=round(f_fs, 3), "First Stage SE"="", "IV-2SLS"="", "IV-2SLS SE"="", check.names=FALSE)
+
+modelsummary(list("First Stage" = first_stage, "IV-2SLS" = model_iv),
+             stars = TRUE,
+             fmt = 3,
+             title = "Instrumental Variables on Education",
+             gof_omit = my_gof_omit,
+             add_rows = rows_q2,
+             shape = term ~ model + statistic,
+             output = "kableExtra",
+             coef_omit = "^region|^urban|^mother|^father",
+             notes = list(
+             "Note: Robust standard errors (HC1) are reported in parentheses.",
+             "Mother occupation, father occupation, region and urban unit size are included but not reported.",
+             "Refer to the Appendix for the full table."
+              ),
+              )%>%
+  kable_styling()
+```
+
+### 2.d.
+.....
+
+The 2SLS results indicate that education has a significant positive impact on wages, although the coefficients for lower education levels (for instance education_level7) show a substantial penalty relative to higher education. After correcting for the endogeneity of education using parental occupational categories as instruments, the wage penalty for individuals from the Rest of Africa (origin07) remains statistically significant at -0.146 (p < 0.01). Compared to the initial OLS estimate (-0.153), the penalty is slightly reduced, suggesting that part of the raw wage gap was previously attributed to educational differences that were themselves correlated with origin.
+
+Thus, after correcting for the endogeneity of education, the estimated wage penalty for `origin07` decreases and overall becomes more significant (the p-values decrease).
+
+**Interpretation for `origin07`:** All else (that we control for) being equal, and correcting for the endogeneity of education using instrumental variables, the average net hourly wage of individuals originating from **the rest of Africa** is **14.6%** lower than that of individuals of French origin. This result is **statistically significant** at the 1%, 5% and 10% levels (p-value=0.00449).
+
+
+
+## Question 3
+
+We consider the panel on:
+
+-   employed active individuals
+-   first and last quarter (`t==1` and `t==6`)
+
+```{r}
+panel_data <- data %>%
+  filter((t == 1 | t == 6), employment_status == 1, !is.na(log_hourly_wage), origin != 99) %>%
+  mutate(
+    age2 = age^2,
+    t_factor = factor(t),
+    origin = factor(origin),
+    urban_unit_size = factor(urban_unit_size),
+    region = factor(region)
+  )
+
+```
+
+### 3.a.
+
+We define the model:
+$$
+log\_hourly\_wage_{it} = \beta \,origin_i + X_{it}'\gamma + \alpha_i + \varepsilon_{it}
+$$
+
+-   **Control variables (**$X_{it}$): we reuse the controls from question 1.
+
+-   We assume **strict exogeneity of the residuals** and of the **individual fixed effects**:
+
+$$
+E(X_{it}\epsilon_{it'}) = 0, \quad \forall (t, t') \in \{1, \dots, T\}^2
+$$
+
+$$
+E(\alpha_i X_{it})=0
+$$
+
+We can then use the **Pooled OLS** estimator seen in chapter 2, thereby correcting the standard errors to account for autocorrelation within each individual.
+
+```{r}
+# Estimate the model using lm_robust to handle the clustering directly
+model_3a <- lm_robust(log_hourly_wage ~ origin + male + age + age2 + region + urban_unit_size + t_factor,
+                      data = panel_data,
+                      clusters = individual_id, 
+                      se_type = "stata")
+
+
+# Table 3: Pooled OLS Wage
+f_q3 <- as.numeric(summary(model_3a)$fstatistic[1])
+rows_q3 <- data.frame(term="F-statistic", "Pooled OLS"=round(f_q3, 3), "Pooled OLS SE"="", check.names=FALSE)
+
+modelsummary(list("Pooled OLS"=model_3a), 
+             stars=TRUE, 
+             fmt=3, 
+             title="Pooled OLS (Wages)", 
+             gof_omit=my_gof_omit, 
+             add_rows=rows_q3,
+             shape = term ~ model + statistic,
+             output = "kableExtra",
+             coef_omit = "^region|^urban",
+             notes = list(
+             "Note: Robust standard errors (HC1) are reported in parentheses.",
+             "Controls for region and urban unit size are included but not reported."
+              ),
+             )%>%
+  kable_styling(latex_options = c("hold_position"))
+```
+
+The Pooled OLS results on the panel data confirm that origin remains a major determinant of wages over time. We observe significant negative coefficients for several groups, most notably for individuals from **South-East Asia (origin06)** at -0.127 and the **Rest of Africa (origin07)** at -0.227. The coefficient for **male** (+0.143) is highly significant, indicating a persistent structural gender wage gap. Finally, the `t_factor6` coefficient (+0.017) is significant at the 1% level, suggesting a modest average increase in real net hourly wages between the first and last quarters for the employed population.
+
+### 3.b.
+
+Yes, it is possible to include the "origin" variable in the Pooled OLS model, because it is constant over time for a given individual.
+
+But this model does not necessarily solve endogeneity problems. For this model to be valid (consistent), we must assume that $E(X_{it}\alpha_i)=0$. This means that origin ($X_{it}$) is not correlated with the unobserved factors of the individual ($\alpha_i$) that influence the wage (such as professional network, oral fluency, or certain unmeasured skills). If these unobserved factors are in reality correlated with origin, then $E(X_{it}\alpha_i) \neq 0$. In this case, the coefficient for the "origin" variable estimated in 3.a will be **biased**.
+
+### 3.c.
+
+If we now allow individual effects to be correlated with the regressors, we have to use the First Difference or Within estimator, which eliminate by construction all variables that do not vary over time for an individual (the $\alpha_i$). Since an individual's origin is **time-invariant**, it is deleted during difference or the Within transformation. Thus, it is **not possible** to directly estimate the effect of the "origin" variable with these 2 methods, because its coefficient would not be identified.
+
+# 2 - Extensive margin (employed active vs. unemployed)
+
+We use the `employment_status` variable which describes the position on the labor market:
+
+-   1 = employed active
+-   2 = unemployed
+-   3 = inactive
+
+For the extensive margin "**employed active vs unemployed**", we restrict the sample to employed or unemployed individuals and construct an indicator variable:
+
+$$
+unemployed_{it} =
+\begin{cases}
+1 & \text{if } employment\_status_{it} = 2 \, (\text{unemployed}) \\\\
+0 & \text{if } employment\_status_{it} = 1 \, (\text{employed active})
+\end{cases}
+$$
+
+```{r}
+data_ext <- data %>%
+  filter(employment_status %in% c(1, 2), origin != 99) %>%
+  mutate(
+    unemployed = ifelse(employment_status == 2, 1L, 0L),
+    age2 = age^2,
+    origin = factor(origin),
+    urban_unit_size = factor(urban_unit_size),
+    region = factor(region)
+  )
+```
+
+
+## Question 4
+
+### 4.a.
+
+We will use the **Pooled OLS** estimator. Since the observations of the same individual are repeated over 6 quarters, the residuals are autocorrelated. We therefore correct the standard errors by **clustering at the individual identifier level**.
+
+```{r}
+# Estimation of the Linear Probability Model (LPM) via Pooled OLS
+model_4a <- lm_robust(unemployed ~ origin + male + age + age2 + urban_unit_size + region + factor(t),
+                      data = data_ext,
+                      clusters = individual_id,
+                      se_type = "stata")
+
+# Table 4: Linear Probability Model
+f_q4 <- as.numeric(summary(model_4a)$fstatistic[1])
+rows_q4 <- data.frame(term="F-statistic", "LPM"=round(f_q4, 3), "LPM SE"="", check.names=FALSE)
+
+modelsummary(list("LPM" = model_4a), 
+             stars = TRUE,
+             fmt = 3,
+             title = "Pooled OLS (Unemployment)",
+             gof_omit = my_gof_omit,
+             add_rows = rows_q4,
+             shape = term ~ model + statistic,
+             coef_omit = "^region|^urban",
+             output = "kableExtra",
+             notes = list(
+             "Note: Robust standard errors (HC1) are reported in parentheses.",
+             "Controls for region and urban unit size are included but not reported."
+              ),
+             )%>%
+  kable_styling(latex_options = c("hold_position"))
+```
+
+The Linear Probability Model (LPM) shows that origin significantly influences the probability of being unemployed. Individuals from the **Maghreb (origin04)** and **South-East Asia (origin06)** face an increased probability of unemployment by 2.9 and 11.9 percentage points, respectively, compared to the French reference group. Interestingly, the **male** coefficient is negative (-0.010) and significant, suggesting that, in this sample, men have a slightly lower probability of being unemployed than women, all else being equal.
+
+### 4.b.
+
+As in question 3, if we wish to allow correlation between the individual effects ($\alpha_i$) and the regressors, we will have to use the **Within** or **First-Difference** estimator to eliminate the $\alpha_i$, because otherwise the estimator will not be consistent. However, in this model, the `origin` variable is **time-invariant** for each individual. It is therefore **captured** within the individual fixed effects ($\alpha_i$) and, consequently, removed by these mathematical transformations. Concretely, the rows for the origin coefficients disappear from the results table: **we can no longer directly identify the effect of origin** in the fixed effects models studied in class.
+
+## Question 5
+
+### 5.a.
+
+-   **Strict Exogeneity:**
+
+$$
+E(X_{it}\epsilon_{it'}) = 0, \quad \forall (t, t') \in \{1, \dots, T\}^2
+$$
+As this is a dynamic model, we cannot assume strict exogeneity. Indeed, it is likely that future employement status $X_{i,t+1}$ is correlated with past shocks (for example $\epsilon_{i,t+1}$. Many uncaptured variables could explain the evolution of the employement status. Such a shock could an accident in $t$ that leads to the incapacity to work in $t+1$. 
+
+-   **Weak Exogeneity:**
+
+$$
+E(X_{it}\epsilon_{it'}) = 0, \quad \forall (t,t') \in \{1,\dots,T\}^2 \text{ such that } t \le t'
+$$
+
+Weak exogeneity seems more credible. We assume that past unemployment is not correlated with current and future shocks. Indeed, it is credible to think that the employment today isn't correlated with what happens today and tomorrow, but only with what happened before. 
+
+### 5.b.
+
+Standard panel estimators fail here. As demonstrated in the course, the Within estimator is inconsistent in a dynamic model because its asymptotic bias is of order $O(1/T)$, which is substantial here given our short time dimension $(T=6)$. The standard First-Difference estimator also fails because differencing the equation creates a mechanical correlation between the differenced lag ($\Delta unemployed_{it−1}$) and the differenced error term ($\Delta \epsilon_{it}$), resulting in a bias that does not disappear asymptotically.
+
+To obtain a consistent estimator, we must rely on instrumental variables. We first difference the equation to eliminate the individual fixed effect ($\alpha_{i}$). Then, exploiting the weak exogeneity assumption, we instrument the endogenous differenced lag ($\Delta unemployed_{it−1}$) using the twice-lagged level of unemployment ($unemployed_{it−2}$).
+
+```{r}
+# Data preparation
+data_ext <- data %>%
+  mutate(
+    emp_status_num = as.numeric(employment_status),
+    unemployed = ifelse(emp_status_num == 2, 1L,
+                  ifelse(emp_status_num == 1, 0L, NA_integer_)),
+    age2 = age^2
+  ) %>%
+  filter(!is.na(unemployed))
+
+# Declaration of the panel structure
+pdm <- pdata.frame(data_ext, index = c("individual_id", "t"))
+
+# Variable creation (Manual differencing)
+pdm$d_unemployed     <- diff(pdm$unemployed)          # ΔY_it
+pdm$lag_unemployed   <- lag(pdm$unemployed, 1)        # Y_{it-1}
+pdm$d_lag_unemployed <- diff(pdm$lag_unemployed)      # ΔY_{it-1} (Endogenous)
+pdm$lag2_unemployed  <- lag(pdm$unemployed, 2)        # Y_{it-2}  (Instrument)
+
+# First stage: Rank condition test
+first_stage <- lm_robust(d_lag_unemployed ~ lag2_unemployed, 
+                         data = pdm, 
+                         clusters = individual_id, 
+                         se_type = "stata")
+
+# IV Estimation in First Differences 
+iv_dyn <- iv_robust(d_unemployed ~ d_lag_unemployed | lag2_unemployed, 
+                    data = pdm, 
+                    clusters = individual_id, 
+                    se_type = "stata")
+
+# Table 5: Dynamic IV
+# We use summary() to pull the F-stats from the manual IV 
+f_d1 <- round(summary(first_stage)$fstatistic[1], 3)
+rows_q5 <- data.frame(
+  term = "F-statistic", 
+  "First Stage" = f_d1, 
+  "First Stage SE"="",
+  "IV-2SLS" = "", 
+  "IV-2SLS SE"="",
+  check.names = FALSE
+)
+
+modelsummary(list("First Stage" = first_stage, "IV-2SLS" = iv_dyn),
+             stars = TRUE,
+             fmt = 3,
+             title = "Dynamic Model Estimation",
+             gof_omit = my_gof_omit,
+             add_rows = rows_q5,
+             shape = term ~ model + statistic,
+             output = "kableExtra") %>%
+  kable_styling(latex_options = c("hold_position"))
+```
+
+The first-stage regression confirms the relevance of our instrument ($unemployed_{it−2}$). The F-statistic is 3600, well above the standard threshold of 10, allowing us to strictly reject the null hypothesis of a weak instrument.
+
+In the second stage, the IV estimator yields a coefficient of 0.395 for the lagged unemployment variable, significant at the 1% level. This implies a strong degree of state dependence: all else being equal, being unemployed in the previous quarter increases the probability of remaining unemployed in the current quarter by approximately 39.5 percentage points. Crucially, because this model is estimated in first differences and instrumented, this 39.5 point penalty represents true state dependence rather than being driven by unobserved individual heterogeneity ($\alpha_{i}$).
+
+
+## Question 6 – Logit / Probit models for the extensive margin
+
+We now account for the **binary** nature of `unemployed` by estimating Logit and Probit models.
+
+### 6.a. – Within / First-Difference methods
+
+Methods such as "first-difference" or "within" are designed for linear models. However, in this case, $Y$ is a binary variable where we seek to predict a probability. This leads to a boundary problem: predictions can fall outside the $[0,1]$ interval if we remain within a linear framework.
+
+Furthermore, **Within** (fixed transformation) or **First-Difference** methods are not directly applicable to standard Probit or Logit models. In a non-linear setting, demeaning the data or differencing observations does not eliminate the individual fixed effect $\alpha_i$ due to the non-linearity of the link function $F(\cdot)$.
+
+### 6.b. – Cross-sectional Logit and Probit ($t = 6$)
+
+We do not include education.
+
+We reuse the $t = 6$ sample used in Question 4.
+
+```{r}
+data_q6 <- data %>%
+  filter(t == 6, employment_status %in% c(1, 2), origin != 99) %>%
+  mutate(
+    unemployed = ifelse(employment_status == 2, 1L, 0L),
+    origin = factor(origin),
+    urban_unit_size = factor(urban_unit_size),
+    region = factor(region)
+  )
+```
+
+The coefficients of non-linear models are not directly interpretable in quantitative terms (unlike the Linear Probability Model). We can only interpret their signs. However, by using **Average Marginal Effects (AME)**, we can quantitatively interpret both models and compare them.
+
+
+```{r}
+# Estimate the Logit model  
+logit_model <- glm(
+  unemployed ~ origin + age + I(age^2) + male + region + urban_unit_size,
+  data = data_q6,
+  family = binomial(link = "logit")
+)
+
+# Compute Average Marginal Effects
+AME_logit <- margins(logit_model)
+
+```
+
+
+```{r}
+# Probit model
+probit_model <- glm(
+  unemployed ~ origin + age + I(age^2) + male + region + urban_unit_size,
+  data = data_q6,
+  family = binomial(link = "probit")
+)
+
+AME_probit <- margins(probit_model)
+```
+```{r}
+# Table 6: Logit vs Probit Comparison
+modelsummary(list("Logit" = logit_model, "Probit" = probit_model),
+
+             stars = TRUE,
+             fmt = 3,
+             title = "Comparison of Logit and Probit Models",
+             gof_omit = "RMSE|Deviance",
+             shape = term ~ model + statistic,
+             output = "kableExtra") %>%
+  kable_styling(latex_options = c("hold_position"))
+
+# Table 7: Logit/Probit Marginal Effects
+modelsummary(list("AME Logit" = AME_logit, "AME Probit" = AME_probit),
+
+             stars = TRUE,
+             fmt = 3,
+             title = "Average Marginal Effects for Logit and Probit",
+             shape = term ~ model + statistic,
+             output = "kableExtra") %>%
+  kable_styling(latex_options = c("hold_position"))
+```
+
+**Logit Model:**
+
+In the Logit model, interpreting the signs shows that originating from Northern Europe or the rest of the world decreases the probability of being unemployed, compared to the French origin baseline. Conversely, for other origins, the probability increases.
+
+Looking at the AMEs, we see that on average, originating from the Maghreb increases the probability of being unemployed by **11.42 percentage points** in average, compared to the French baseline. In contrast, originating from Northern Europe decreases the probability of being unemployed by **1.65 percentage points** in average.
+
+**Probit Model:**
+
+We find the same signs for the coefficients, though the values differ slightly. However, the AMEs are nearly identical between the two models.
+
+### 6.c. – Endogeneity of education and the Rivers–Vuong method (Concept)
+
+As discussed in Question 2 (Part 1), the level of education can be **endogenous** in the unemployment model due to factors like the anticipation of a difficult labor market or unobserved financial constraints.
+
+The Rivers–Vuong method for a **Probit** model with an endogenous explanatory variable follows these steps:
+
+1.  **First step (Auxiliary regression):**
+    Regress `education_level` on the instruments (e.g., `mother_occ_cat`, `father_occ_cat`) and the other exogenous regressors; retrieve the **residuals** $\hat{v}$.
+2.  **Second step (Augmented Probit):**
+    Estimate a Probit of `unemployed` on `origin`, `age`, `age2`, `male`, `education_level`, and the residual $\hat{v}$.
+    -   If the coefficient of $\hat{v}$ is statistically significant, it indicates the **endogeneity** of `education_level`.
+    -   The marginal effect of `education_level` corrected for endogeneity is then derived from its coefficient in this augmented equation.
+
+
+------------------------------------------------------------------------
+
+```{r}
+# Rivers-Vuong Method (Degree Endogeneity)
+# Create a binary variable for "Higher Education Degree" (modality 1 of education_level)
+data_q6 <- data_q6 %>% 
+  mutate(higher_ed = ifelse(education_level == "1", 1, 0))
+
+# First stage (OLS): Regress the endogenous variable on the instruments
+first_stage <- lm(
+  higher_ed ~ origin + age + I(age^2) + male + father_occ_cat + mother_occ_cat + region + urban_unit_size, 
+  data = data_q6
+)
+
+# Retrieve residuals (v_hat)
+data_q6$resid_vhat <- residuals(first_stage)
+
+# Second stage: Augmented Probit (Rivers-Vuong)
+probit_augmented <- glm(
+  unemployed ~ origin + age + I(age^2) + male + region + urban_unit_size + higher_ed + resid_vhat,
+  data = data_q6,
+  family = binomial(link = "probit")
+)
+
+# Calculate AMEs for the corrected quantitative interpretation
+ame_rivers_vuong <- margins(probit_augmented)
+```
+
+```{r}
+# Table 8: Rivers-Vuong (RV) Endogeneity Analysis
+modelsummary(list("RV Probit" = probit_augmented),
+             stars = TRUE,
+             fmt = 3,
+             title = "Rivers-Vuong Augmented Probit (Endogeneity Test)",
+             gof_omit = "RMSE|Deviance",
+             shape = term ~ model + statistic,
+             output = "kableExtra") %>%
+  kable_styling(latex_options = c("hold_position"))
+
+# Table 9: Rivers-Vuong Marginal Effects
+modelsummary(list("AME RV" = ame_rivers_vuong),
+             stars = TRUE,
+             fmt = 3,
+             title = "Average Marginal Effects (Corrected for Endogeneity)",
+             shape = term ~ model + statistic,
+             output = "kableExtra") %>%
+  kable_styling(latex_options = c("hold_position"))
+```
+
+The coefficient for `resid_vhat` is non-zero and significant, confirming that education is indeed endogenous. By correcting for this endogeneity bias, we can now interpret the results while properly controlling for education.
+
+The Rivers–Vuong test confirms the endogeneity of education in the unemployment model, as the coefficient for the residual resid_vhat (+0.278) is statistically significant (p = 0.0011) . Looking at the Average Marginal Effects (AME), having a higher education degree reduces the probability of unemployment by 7.5 percentage points after correcting for endogeneity. Even after this correction and controlling for human capital, the penalty for origin remains high; for instance, the probability of unemployment for individuals of South-East Asian origin (origin06) is still 10.9 percentage points higher than the reference group.
+
+### Summary of the Extensive Margin
+
+-   In both **LPM** and **Logit/Probit** models, certain origins (notably **Maghreb** and **Eastern Europe**) are associated with a **significantly higher probability of unemployment** compared to the French origin, all else being equal.
+-   The **fixed effects** panel analysis demonstrates that the effect of `origin` cannot be identified in that framework, as it is absorbed by the time-invariant individual effects.
+-   The **dynamic state dependence model** highlights a **strong persistence of unemployment** (high coefficient on `lag_unemployed`), though this persistence conflates true state dependence with unobserved heterogeneity.
+
+These results complement the findings on the intensive margin: not only do certain origins face a **wage penalty** conditional on being employed, but they are also more exposed to the **structural risk of unemployment**.
+
+# Appendix 
+\setcounter{table}{0}
+\renewcommand{\thetable}{A\arabic{table}}
+This part contains the various tables that couldn't fit nicely in the document and should serve as a reference if needed. Use the title to refer to the corresponding table in the document. 
+
+```{r}
+modelsummary(models_q1, 
+             stars = TRUE, 
+             fmt = 3,
+             title = "Decomposition of the Origin Wage Gap",
+             gof_omit = my_gof_omit,
+             add_rows = rows_q1,
+             output="kableExtra",
+             longtable=TRUE
+             ) %>%
+  # 3. Tell LaTeX to repeat the column names at the top of every new page!
+  kable_styling(latex_options = c("repeat_header"))
+```
+```{r}
+modelsummary(list("First Stage" = first_stage, "IV-2SLS" = model_iv),
+             stars = TRUE,
+             fmt = 3,
+             title = "Instrumental Variables on Education",
+             gof_omit = my_gof_omit,
+             add_rows = rows_q2,
+             shape = term ~ model + statistic,
+             output = "kableExtra",
+             notes = list(
+             "Note: Robust standard errors (HC1) are reported in parentheses."
+              ),
+              ) %>%
+    kable_styling(latex_options = c("repeat_header"))
+```
+
+```{r}
+modelsummary(list("Pooled OLS"=model_3a), 
+             stars=TRUE, 
+             fmt=3, 
+             title="Pooled OLS (Wages)", 
+             gof_omit=my_gof_omit, 
+             add_rows=rows_q3,
+             shape = term ~ model + statistic,
+             output = "kableExtra",
+             notes = list(
+             "Note: Robust standard errors (HC1) are reported in parentheses."
+              ),
+             )%>%
+  kable_styling(latex_options = c("repeat_header"))
+```
+
+```{r}
+modelsummary(list("LPM" = model_4a), 
+             stars = TRUE,
+             fmt = 3,
+             title = "Pooled OLS (Unemployment)",
+             gof_omit = my_gof_omit,
+             add_rows = rows_q4,
+             shape = term ~ model + statistic,
+             output = "kableExtra",
+             notes = list(
+             "Note: Robust standard errors (HC1) are reported in parentheses."
+              ),
+             )%>%
+  kable_styling(latex_options = c("repeat_header"))
+```
